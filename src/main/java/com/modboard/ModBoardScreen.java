@@ -433,22 +433,15 @@ public final class ModBoardScreen extends Screen {
         float textX = CARD_PAD + CARD_ICON + CARD_ICON_GAP;
         int textW = Math.max(36, Math.round(cardW - textX - CARD_PAD));
 
-        List<String> titleLines = ModText.wrapLimited(font, entry.displayName(), textW, 2, true);
-        if (titleLines.isEmpty()) {
-            titleLines = List.of(entry.id());
-        }
-        String ver = entry.version();
-        String meta = ver.isEmpty() ? entry.id() : "v" + ver + "  |  " + entry.id();
-        meta = ModText.ellipsize(font, meta, textW, false);
-
-        String desc = entry.previewText().isEmpty() ? I18n.get("modboard.card.no_description") : entry.previewText();
-        List<String> descLines = ModText.wrapLimited(font, desc, textW, 3, false);
+        ModEntry.CardText text = entry.cardText(font, textW);
+        List<String> titleLines = text.titleLines();
+        List<String> descLines = text.descLines();
 
         float rightH = titleLines.size() * LINE + 1f + LINE + 3f + descLines.size() * LINE;
         float contentH = Math.max(CARD_ICON, rightH);
         float actionY = CARD_PAD + contentH + 7f;
         float cardH = actionY + 10f + 10f;
-        return new CardLayout(entry, cardW, cardH, titleLines, meta, descLines, actionY);
+        return new CardLayout(entry, cardW, cardH, titleLines, text.meta(), descLines, actionY);
     }
 
     // =====================================================================
@@ -456,6 +449,7 @@ public final class ModBoardScreen extends Screen {
     // =====================================================================
 
     @Override
+    @SuppressWarnings("deprecation")
     public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         long now = System.nanoTime();
         float dt = lastFrameNanos == 0L ? 1f / 60f : Math.min(0.05f, (now - lastFrameNanos) / 1_000_000_000f);
@@ -471,19 +465,25 @@ public final class ModBoardScreen extends Screen {
             detailScrollCurrent = detailScrollTarget;
         }
 
+        ModLogos.beginFrame();
         this.renderBackground(g, mouseX, mouseY, partialTick);
 
-        // Translucent full-screen tint over the blurred panorama / world.
-        g.fillGradient(0, 0, width, height, 0xB80A0F1C, 0xE6080B15);
-        g.fillGradient(0, 0, width, 140, 0x1F38BDF8, 0x0038BDF8);
+        // drawManaged() lets Minecraft batch all GUI quads into a single buffer instead of
+        // flushing after every fill()/drawString() call. On big mod packs that is the difference
+        // between thousands of draw calls per frame and just a handful.
+        g.drawManaged(() -> {
+            // Translucent full-screen tint over the blurred panorama / world.
+            g.fillGradient(0, 0, width, height, 0xB80A0F1C, 0xE6080B15);
+            g.fillGradient(0, 0, width, 140, 0x1F38BDF8, 0x0038BDF8);
 
-        drawHeader(g, mouseX, mouseY, dt);
-        drawList(g, mouseX, mouseY, dt);
-        drawFooter(g, mouseX, mouseY, dt);
-        if (detailEntry != null) {
-            drawDetailModal(g, mouseX, mouseY, dt);
-        }
-        drawToast(g);
+            drawHeader(g, mouseX, mouseY, dt);
+            drawList(g, mouseX, mouseY, dt);
+            drawFooter(g, mouseX, mouseY, dt);
+            if (detailEntry != null) {
+                drawDetailModal(g, mouseX, mouseY, dt);
+            }
+            drawToast(g);
+        });
     }
 
     // ------------------------------ Header ------------------------------
@@ -686,6 +686,9 @@ public final class ModBoardScreen extends Screen {
         ModLogos.Logo logo = ModLogos.get(entry);
         if (logo != null) {
             UiDraw.fillRoundedRect(g, innerX, innerY, innerS, innerS, innerRadius, 0xFF0B101B);
+            // blit() draws immediately instead of using the managed batch, so flush the pending
+            // card fills first to keep the logo on top of them.
+            g.flush();
             g.blitInscribed(logo.texture(), Math.round(innerX), Math.round(innerY),
                     Math.round(innerS), Math.round(innerS), logo.width(), logo.height(), true, true);
         } else {

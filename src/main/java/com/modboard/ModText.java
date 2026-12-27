@@ -116,10 +116,19 @@ public final class ModText {
      * the last visible line is shortened and ends with an ellipsis.
      */
     public static List<String> wrapLimited(Font font, @Nullable String text, int maxWidth, int maxLines, boolean bold) {
-        if (maxLines <= 0 || maxWidth <= 0) {
+        if (maxLines <= 0 || maxWidth <= 0 || text == null || text.isEmpty()) {
             return List.of();
         }
-        List<String> all = wrapAll(font, text, maxWidth, bold);
+        // Stop as soon as we have one line more than needed: wrapping a huge description in
+        // full only to throw away everything after the third line was a major lag source.
+        List<String> all = new ArrayList<>(maxLines + 1);
+        wrapCapped(font, text, maxWidth, bold, maxLines + 1, all);
+        while (!all.isEmpty() && all.get(0).isEmpty()) {
+            all.remove(0);
+        }
+        while (!all.isEmpty() && all.get(all.size() - 1).isEmpty()) {
+            all.remove(all.size() - 1);
+        }
         if (all.size() <= maxLines) {
             return all;
         }
@@ -127,6 +136,84 @@ public final class ModText {
         String last = limited.get(maxLines - 1);
         limited.set(maxLines - 1, ellipsize(font, last, maxWidth, bold));
         return limited;
+    }
+
+    /** Wraps at most {@code cap} lines into {@code out}; returns true if it had to stop early. */
+    private static boolean wrapCapped(Font font, String text, int maxWidth, boolean bold, int cap, List<String> out) {
+        String[] paragraphs = text.split("\n", -1);
+        for (String raw : paragraphs) {
+            if (out.size() >= cap) {
+                return true;
+            }
+            String paragraph = raw.trim();
+            if (paragraph.isEmpty()) {
+                out.add("");
+                continue;
+            }
+            if (wrapParagraphCapped(font, paragraph, maxWidth, bold, cap, out)) {
+                return true;
+            }
+        }
+        return out.size() >= cap;
+    }
+
+    private static boolean wrapParagraphCapped(Font font, String paragraph, int maxWidth, boolean bold,
+                                               int cap, List<String> out) {
+        String[] words = paragraph.split(" +");
+        StringBuilder line = new StringBuilder();
+        for (String word : words) {
+            if (word.isEmpty()) {
+                continue;
+            }
+            if (line.length() == 0) {
+                if (appendWordCapped(font, word, maxWidth, bold, line, out, cap)) {
+                    return true;
+                }
+                continue;
+            }
+            String candidate = line + " " + word;
+            if (measure(font, candidate, bold) <= maxWidth) {
+                line.append(' ').append(word);
+            } else {
+                out.add(line.toString());
+                if (out.size() >= cap) {
+                    return true;
+                }
+                line.setLength(0);
+                if (appendWordCapped(font, word, maxWidth, bold, line, out, cap)) {
+                    return true;
+                }
+            }
+        }
+        if (line.length() > 0) {
+            out.add(line.toString());
+            return out.size() >= cap;
+        }
+        return false;
+    }
+
+    private static boolean appendWordCapped(Font font, String word, int maxWidth, boolean bold,
+                                            StringBuilder line, List<String> out, int cap) {
+        if (measure(font, word, bold) <= maxWidth) {
+            line.append(word);
+            return false;
+        }
+        StringBuilder chunk = new StringBuilder();
+        for (int i = 0; i < word.length(); ) {
+            int cp = word.codePointAt(i);
+            String piece = new String(Character.toChars(cp));
+            if (chunk.length() > 0 && measure(font, chunk + piece, bold) > maxWidth) {
+                out.add(chunk.toString());
+                if (out.size() >= cap) {
+                    return true;
+                }
+                chunk.setLength(0);
+            }
+            chunk.append(piece);
+            i += Character.charCount(cp);
+        }
+        line.append(chunk);
+        return false;
     }
 
     private static void wrapParagraph(Font font, String paragraph, int maxWidth, boolean bold, List<String> out) {

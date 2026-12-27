@@ -6,6 +6,11 @@ import net.minecraft.client.gui.GuiGraphics;
  * Small immediate-mode drawing toolkit: rounded rectangles, gradients, circles and primitive
  * icons. Everything is drawn with {@link GuiGraphics#fill} so it works at any GUI scale and
  * under an active pose transformation.
+ *
+ * <p>Rounded rectangles are intentionally drawn with as few {@code fill} calls as possible:
+ * only the rounded corners are split into scanlines while the flat middle part is emitted as a
+ * single quad (or a single {@code fillGradient} call). On big mod packs this reduces thousands
+ * of draw commands per frame down to a couple of hundred.</p>
  */
 public final class UiDraw {
     private UiDraw() {}
@@ -41,8 +46,8 @@ public final class UiDraw {
     }
 
     /**
-     * Draws a rounded rectangle row by row so that corners are properly anti-aliased by the
-     * scanline curvature, and the fill can smoothly change colour from top to bottom.
+     * Draws a rounded rectangle with a vertical colour gradient. Only the rows that actually
+     * have a rounded corner are drawn individually; the flat middle is one gradient fill.
      */
     public static void fillRoundedGradient(GuiGraphics g, float x, float y, float w, float h, float radius, int topColor, int bottomColor) {
         if (w <= 0f || h <= 0f) {
@@ -54,26 +59,123 @@ public final class UiDraw {
         int height = Math.max(1, Math.round(h));
         float r = Math.max(0f, Math.min(radius, Math.min(width, height) / 2f));
 
-        for (int row = 0; row < height; row++) {
-            float t = height <= 1 ? 0f : row / (float) (height - 1);
-            int color = topColor == bottomColor ? topColor : lerpColor(topColor, bottomColor, t);
-            float inset;
-            float cy = row + 0.5f;
-            if (cy < r) {
-                float dy = r - cy;
-                inset = r - (float) Math.sqrt(Math.max(0f, r * r - dy * dy));
-            } else if (cy > height - r) {
-                float dy = cy - (height - r);
-                inset = r - (float) Math.sqrt(Math.max(0f, r * r - dy * dy));
+        // Number of rows at the top (and symmetrically at the bottom) that have a non-zero
+        // corner inset after pixel rounding. Everything in between is a plain rectangle.
+        int cornerRows = 0;
+        while (cornerRows < height / 2 && cornerInset(cornerRows, height, r) != 0) {
+            cornerRows++;
+        }
+
+        if (topColor == bottomColor) {
+            fillRoundedSolid(g, x0, y0, width, height, r, cornerRows, topColor);
+            return;
+        }
+
+        if (cornerRows == 0) {
+            g.fillGradient(x0, y0, x0 + width, y0 + height, topColor, bottomColor);
+            return;
+        }
+
+        for (int row = 0; row < cornerRows; row++) {
+            drawGradientRow(g, x0, y0, width, height, r, row, topColor, bottomColor);
+            int bottomRow = height - 1 - row;
+            drawGradientRow(g, x0, y0, width, height, r, bottomRow, topColor, bottomColor);
+        }
+
+        int midTop = cornerRows;
+        int midBottom = height - cornerRows;
+        if (midBottom > midTop) {
+            int c1 = rowColor(topColor, bottomColor, midTop, height);
+            int c2 = rowColor(topColor, bottomColor, midBottom - 1, height);
+            if (c1 == c2) {
+                g.fill(x0, y0 + midTop, x0 + width, y0 + midBottom, c1);
             } else {
-                inset = 0f;
-            }
-            int left = x0 + Math.round(inset);
-            int right = x0 + width - Math.round(inset);
-            if (right > left) {
-                g.fill(left, y0 + row, right, y0 + row + 1, color);
+                g.fillGradient(x0, y0 + midTop, x0 + width, y0 + midBottom, c1, c2);
             }
         }
+    }
+
+    /** Solid rounded rectangle: groups consecutive rows with the same width into one fill. */
+    private static void fillRoundedSolid(GuiGraphics g, int x0, int y0, int width, int height,
+                                        float r, int cornerRows, int color) {
+        if (cornerRows == 0) {
+            g.fill(x0, y0, x0 + width, y0 + height, color);
+            return;
+        }
+
+        // Flat middle.
+        int midTop = cornerRows;
+        int midBottom = height - cornerRows;
+        if (midBottom > midTop) {
+            g.fill(x0, y0 + midTop, x0 + width, y0 + midBottom, color);
+        }
+
+        // Top corner bands (consecutive rows with the same inset share a single fill).
+        int row = 0;
+        while (row < cornerRows) {
+            int inset = cornerInset(row, height, r);
+            int end = row + 1;
+            while (end < cornerRows && cornerInset(end, height, r) == inset) {
+                end++;
+            }
+            int right = x0 + width - inset;
+            if (right > x0 + inset) {
+                g.fill(x0 + inset, y0 + row, right, y0 + end, color);
+            }
+            row = end;
+        }
+
+        // Bottom corner bands.
+        row = height - cornerRows;
+        while (row < height) {
+            int inset = cornerInset(row, height, r);
+            int end = row + 1;
+            while (end < height && cornerInset(end, height, r) == inset) {
+                end++;
+            }
+            int right = x0 + width - inset;
+            if (right > x0 + inset) {
+                g.fill(x0 + inset, y0 + row, right, y0 + end, color);
+            }
+            row = end;
+        }
+    }
+
+    private static void drawGradientRow(GuiGraphics g, int x0, int y0, int width, int height,
+                                        float r, int row, int topColor, int bottomColor) {
+        int inset = cornerInset(row, height, r);
+        int right = x0 + width - inset;
+        if (right <= x0 + inset) {
+            return;
+        }
+        g.fill(x0 + inset, y0 + row, right, y0 + row + 1, rowColor(topColor, bottomColor, row, height));
+    }
+
+    private static int rowColor(int topColor, int bottomColor, int row, int height) {
+        if (topColor == bottomColor || height <= 1) {
+            return topColor;
+        }
+        float t = row / (float) (height - 1);
+        return lerpColor(topColor, bottomColor, t);
+    }
+
+    /** Horizontal inset of a rounded corner at {@code row}, in whole pixels. */
+    private static int cornerInset(int row, int height, float r) {
+        if (r <= 0f) {
+            return 0;
+        }
+        float cy = row + 0.5f;
+        float inset;
+        if (cy < r) {
+            float dy = r - cy;
+            inset = r - (float) Math.sqrt(Math.max(0f, r * r - dy * dy));
+        } else if (cy > height - r) {
+            float dy = cy - (height - r);
+            inset = r - (float) Math.sqrt(Math.max(0f, r * r - dy * dy));
+        } else {
+            return 0;
+        }
+        return Math.round(inset);
     }
 
     /**
@@ -159,7 +261,7 @@ public final class UiDraw {
     public static void fillLine(GuiGraphics g, float x1, float y1, float x2, float y2, float thickness, int color) {
         float dx = x2 - x1;
         float dy = y2 - y1;
-        int steps = (int) Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) * 2f) + 1;
+        int steps = Math.max(1, (int) Math.ceil(Math.max(Math.abs(dx), Math.abs(dy))));
         float half = Math.max(0.5f, thickness / 2f);
         for (int i = 0; i <= steps; i++) {
             float t = i / (float) steps;

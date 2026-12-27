@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.resources.language.I18n;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.ModList;
@@ -31,9 +32,11 @@ public final class ModEntry {
     private final ModContainer container;
     private final IModInfo info;
     private final String id;
+    private final String idLower;
     private final String displayName;
     private final String sortName;
     private final String description;
+    private final String descriptionLower;
     private final String previewText;
     private final String version;
     private final String authors;
@@ -43,18 +46,26 @@ public final class ModEntry {
     private final int accent;
     private final boolean customConfigScreen;
     private final boolean neoForgeConfigs;
-    private final List<String> configFiles;
+    @Nullable
+    private List<String> configFiles;
+    @Nullable
+    private CardText cardText;
+    private int cardTextWidth = Integer.MIN_VALUE;
+
+    private static volatile List<ModEntry> cachedAll;
 
     private ModEntry(ModContainer container) {
         this.container = container;
         this.info = container.getModInfo();
         this.id = info.getModId();
+        this.idLower = id.toLowerCase(Locale.ROOT);
         this.displayName = cleanName(info.getDisplayName(), id);
         this.sortName = ModText.stripFormatting(this.displayName).toLowerCase(Locale.ROOT);
         this.accent = UiTheme.accentFor(id);
 
         String rawDescription = localizedDescription(info);
         this.description = ModText.cleanDescription(rawDescription);
+        this.descriptionLower = description.toLowerCase(Locale.ROOT);
         this.previewText = ModText.singleLine(this.description);
 
         this.version = versionString(info);
@@ -68,23 +79,35 @@ public final class ModEntry {
 
         this.customConfigScreen = detectCustomConfigScreen(container);
         this.neoForgeConfigs = detectNeoForgeConfigs(id);
-        this.configFiles = (customConfigScreen || neoForgeConfigs) ? List.of() : findConfigFiles(id);
+        // Config directory lookup is deferred until the details modal actually needs it.
+        this.configFiles = (customConfigScreen || neoForgeConfigs) ? List.of() : null;
     }
 
     public static List<ModEntry> loadAll() {
-        List<ModEntry> entries = new ArrayList<>();
-        for (ModContainer container : ModList.get().getSortedMods()) {
-            IModInfo info = container.getModInfo();
-            if (info == null || HIDDEN_MODS.contains(info.getModId())) {
-                continue;
-            }
-            try {
-                entries.add(new ModEntry(container));
-            } catch (RuntimeException ex) {
-                ModBoardMod.LOGGER.warn("Failed to read metadata for mod {}", info.getModId(), ex);
-            }
+        List<ModEntry> entries = cachedAll;
+        if (entries != null) {
+            return entries;
         }
-        return List.copyOf(entries);
+        synchronized (ModEntry.class) {
+            entries = cachedAll;
+            if (entries != null) {
+                return entries;
+            }
+            List<ModEntry> loaded = new ArrayList<>();
+            for (ModContainer container : ModList.get().getSortedMods()) {
+                IModInfo info = container.getModInfo();
+                if (info == null || HIDDEN_MODS.contains(info.getModId())) {
+                    continue;
+                }
+                try {
+                    loaded.add(new ModEntry(container));
+                } catch (RuntimeException ex) {
+                    ModBoardMod.LOGGER.warn("Failed to read metadata for mod {}", info.getModId(), ex);
+                }
+            }
+            cachedAll = List.copyOf(loaded);
+            return cachedAll;
+        }
     }
 
     public ModContainer container() {
@@ -154,16 +177,47 @@ public final class ModEntry {
 
     /** Config files that seem to belong to this mod (only scanned when no screen is registered). */
     public List<String> configFiles() {
-        return configFiles;
+        List<String> files = configFiles;
+        if (files == null) {
+            files = findConfigFiles(id);
+            configFiles = files;
+        }
+        return files;
     }
+
+    /**
+     * Wrapped card texts cached for the current card width. Rebuilding the grid (typing into
+     * the search box, changing sorting, resizing) no longer re-measures every mod description.
+     */
+    public CardText cardText(Font font, int textW) {
+        int width = Math.max(36, textW);
+        CardText cached = cardText;
+        if (cached != null && cardTextWidth == width) {
+            return cached;
+        }
+        List<String> titleLines = ModText.wrapLimited(font, displayName, width, 2, true);
+        if (titleLines.isEmpty()) {
+            titleLines = List.of(id);
+        }
+        String meta = version.isEmpty() ? id : "v" + version + "  |  " + id;
+        meta = ModText.ellipsize(font, meta, width, false);
+        String desc = previewText.isEmpty() ? I18n.get("modboard.card.no_description") : previewText;
+        List<String> descLines = ModText.wrapLimited(font, desc, width, 3, false);
+        CardText created = new CardText(List.copyOf(titleLines), meta, List.copyOf(descLines));
+        cardText = created;
+        cardTextWidth = width;
+        return created;
+    }
+
+    public record CardText(List<String> titleLines, String meta, List<String> descLines) {}
 
     public boolean matches(String queryLower) {
         if (queryLower.isEmpty()) {
             return true;
         }
         return sortName.contains(queryLower)
-                || id.toLowerCase(Locale.ROOT).contains(queryLower)
-                || description.toLowerCase(Locale.ROOT).contains(queryLower);
+                || idLower.contains(queryLower)
+                || descriptionLower.contains(queryLower);
     }
 
     public static Comparator<ModEntry> comparator(ModBoardConfig.SortMode mode) {
@@ -252,36 +306,59 @@ public final class ModEntry {
         }
     }
 
+    private record ConfigDirEntry(String name, String lower, boolean directory) {}
+
+    private static volatile List<ConfigDirEntry> configDirEntries;
+
+    /** Reads the config directory once instead of once per mod. */
+    private static List<ConfigDirEntry> configDirEntries() {
+        List<ConfigDirEntry> entries = configDirEntries;
+        if (entries != null) {
+            return entries;
+        }
+        synchronized (ModEntry.class) {
+            entries = configDirEntries;
+            if (entries != null) {
+                return entries;
+            }
+            List<ConfigDirEntry> found = new ArrayList<>();
+            Path configDir = FMLPaths.CONFIGDIR.get();
+            if (Files.isDirectory(configDir)) {
+                try (Stream<Path> stream = Files.list(configDir)) {
+                    for (Path path : stream.toList()) {
+                        String name = path.getFileName().toString();
+                        if (Files.isDirectory(path)) {
+                            found.add(new ConfigDirEntry(name, name.toLowerCase(Locale.ROOT), true));
+                        } else if (Files.isRegularFile(path)) {
+                            found.add(new ConfigDirEntry(name, name.toLowerCase(Locale.ROOT), false));
+                        }
+                    }
+                } catch (IOException ex) {
+                    ModBoardMod.LOGGER.debug("Could not scan the config directory", ex);
+                }
+            }
+            configDirEntries = List.copyOf(found);
+            return configDirEntries;
+        }
+    }
+
     /**
      * Looks for files or folders named after the mod inside the config directory. Used only as a
      * hint in the details view for mods that do not expose an in-game settings screen.
      */
     private static List<String> findConfigFiles(String modId) {
-        Path configDir = FMLPaths.CONFIGDIR.get();
-        if (!Files.isDirectory(configDir)) {
-            return List.of();
-        }
         String id = modId.toLowerCase(Locale.ROOT);
         List<String> found = new ArrayList<>();
-        try (Stream<Path> stream = Files.list(configDir)) {
-            for (Path path : stream.toList()) {
-                String name = path.getFileName().toString();
-                String lower = name.toLowerCase(Locale.ROOT);
-                boolean matches = lower.equals(id)
-                        || lower.startsWith(id + ".")
-                        || lower.startsWith(id + "-")
-                        || lower.startsWith(id + "_");
-                if (!matches) {
-                    continue;
-                }
-                if (Files.isDirectory(path)) {
-                    found.add(name + "/");
-                } else if (Files.isRegularFile(path)) {
-                    found.add(name);
-                }
+        for (ConfigDirEntry entry : configDirEntries()) {
+            String lower = entry.lower();
+            boolean matches = lower.equals(id)
+                    || lower.startsWith(id + ".")
+                    || lower.startsWith(id + "-")
+                    || lower.startsWith(id + "_");
+            if (!matches) {
+                continue;
             }
-        } catch (IOException ex) {
-            ModBoardMod.LOGGER.debug("Could not scan config directory for {}", modId, ex);
+            found.add(entry.directory() ? entry.name() + "/" : entry.name());
         }
         found.sort(String.CASE_INSENSITIVE_ORDER);
         return List.copyOf(found);
